@@ -24,6 +24,9 @@ description: 給讀者使用的小說產生器（Reader-Facing Autonomous Novel 
 3. **大綱先行與篇幅自適應記憶系統**
    - **開寫正文前必先完成大綱**：撰寫引人入勝的完整大綱、故事聖經與伏筆清單，確認起承轉合與情緒曲線具備追讀動力。
    - 依據目標篇幅動態啟用記憶與連續性追蹤機制（詳見 [references/story_architecture_and_continuity.md](./references/story_architecture_and_continuity.md)），追蹤時間線、地點、傷勢／物品狀態、人物性格與「情報不對稱（誰知道／還不知道什麼）」。每批開寫前必先重讀大綱、故事聖經與最新連續性帳本，杜絕吃書、OOC（性格走鐘）與伏筆遺漏。
+   - **微觀敘事雙鎖定（寫作階段必守）**：
+     - **限知旁白鎖定當下認知（POV-Locked Narration）**：情報不對稱同時約束角色對話、跨章追蹤與**同章段內的敘事旁白／內心獨白**。凡視角角色在「該句當下」尚未得知的名稱、身分、功能或真相，旁白一律禁止偷跑，僅能使用 `02_story_bible.md` 登記的揭曉前限定代稱。
+     - **句級微觀因果當下成立（Beat-by-Beat Causality）**：角色在危機、戰鬥、博弈或逃生中做出的每個高風險動作，其動機、情報依據、戰術邏輯與當下體能／傷勢／裝備條件必須在動作發生前成立，嚴禁先做反常識送死舉動、後靠下一段能力覺醒或巧合圓場。
 
 4. **嚴格語言純淨規範（Strict Language Purity Contract）**
    - 開寫前必須在 `01_outline.md` 中鎖定輸出語言、地區變體與標點紅線（使用者未指定時，預設**完全跟隨使用者提問的語言與字體**，例如繁體中文台灣用語與全形「」『』標點，並預設禁用分號與破折號）。
@@ -32,7 +35,7 @@ description: 給讀者使用的小說產生器（Reader-Facing Autonomous Novel 
 
 5. **強制獨立盲讀 Subagent 校稿關卡**
    - 正文完稿並通過自動化檢測後，**必須**透過 `define_subagent`（`enable_write_tools: false`，唯讀）註冊並使用 `invoke_subagent` 啟動**全新、從未看過本作與主對話紀錄的獨立校稿員 `novel-blind-proofreader`**（系統提示與調度規範見 [resources/blind_proofreader_prompt.md](./resources/blind_proofreader_prompt.md)）。
-   - **嚴禁**將主作者的大綱辯解、創作心得或對話歷史洩漏給盲讀校稿員；校稿員必須以「第一次翻開書的讀者＋資深暢銷書主編」視角冷啟動盲讀正文檔案，並嚴格把關**劇情邏輯、前後因果關係、用字用語、標點符號**四大紅線（含連續性、去 AI 味、語句通順與篇幅完整度，不放水、不腦補作者未寫出的前因）。
+   - **嚴禁**將主作者的大綱辯解、創作心得或對話歷史洩漏給盲讀校稿員；校稿員必須以「第一次翻開書的讀者＋資深暢銷書主編」視角冷啟動盲讀正文檔案，並嚴格把關**劇情邏輯、前後因果關係、用字用語、標點符號**四大紅線（含連續性、去 AI 味、語句通順與篇幅完整度，不放水、不腦補作者未寫出的前因），且須執行**揭曉句反向倒查法**、**遮蔽後續觸發點測試（Next-Paragraph Mask Test）**，並對開篇黃金章節（如第一卷第一章或核心能力／世界觀初次揭曉章節）實施最高精度逐段精審。
    - 只要校稿報告出現任何 `BLOCKER > 0` 或 `MAJOR > 0`，作者 AI 必須自行修訂正文、重跑自動化檢測腳本，並提交複審（若屬重大結構重寫，必須啟動全新盲讀 subagent 實例；局部修訂可使用 `send_message` 複核；上限 **3 輪**以免無窮迴圈），直到取得 `VERDICT: PASS`（`BLOCKER: 0`、`MAJOR: 0`）後方可交付讀者。
 
 ---
@@ -80,14 +83,14 @@ description: 給讀者使用的小說產生器（Reader-Facing Autonomous Novel 
 
 1. 參照 [references/story_architecture_and_continuity.md](./references/story_architecture_and_continuity.md) 撰寫：
    - `_production_spoilers/01_outline.md`（必含 `Language Contract`、允許例外清單、核心懸念與轉折、逐章大綱與字數配額）。
-   - `_production_spoilers/02_story_bible.md`（角色性格、核心慾望、說話口癖、人物關係、世界觀硬規則、專有名詞統一表、伏筆埋設與回收 ID 表）。
+   - `_production_spoilers/02_story_bible.md`（角色性格、核心慾望、說話口癖、人物關係、世界觀硬規則、專有名詞統一與揭曉前代稱表（含首次正式揭曉節點）、伏筆埋設與回收 ID 表）。
    - `_production_spoilers/03_continuity_log.md`（初始時間線、各角色起始狀態與已知情報）。
 2. 自檢大綱是否具備：強開篇鉤子、中段衝突升級、合理且出人意料的高潮、回收所有主要伏筆的結局。確認無誤後直接進入 Phase 2，**不詢問使用者**。
 
 ### Phase 2：分批撰寫與滾動記憶維護
 
-1. 參照 [references/bestseller_prose_and_language.md](./references/bestseller_prose_and_language.md) 的暢銷文筆與去 AI 味原則撰寫每章正文至 `_production_spoilers/chapters/chXX.md`。
-2. **寫前必讀**：每開始新一批（小品可一次寫完；中短篇每 1–2 章；長篇／鉅作每章）前，先重讀 `01_outline.md` 對應章節、`02_story_bible.md` 相關條目，以及最新 `03_continuity_log.md`。
+1. 參照 [references/bestseller_prose_and_language.md](./references/bestseller_prose_and_language.md) 的暢銷文筆、去 AI 味、限知旁白當下認知鎖定與句級微觀因果成立原則，撰寫每章正文至 `_production_spoilers/chapters/chXX.md`。
+2. **寫前必讀**：每開始新一批（小品可一次寫完；中短篇每 1–2 章；長篇／鉅作每章）前，先重讀 `01_outline.md` 對應章節、`02_story_bible.md` 相關條目（特別核對尚未揭曉名詞的揭曉節點與限定代稱），以及最新 `03_continuity_log.md`（當下傷勢、體力、裝備與旁白情報邊界）。
 3. **寫後必記**：完成該章／該批後，立即更新 `03_continuity_log.md`（時間推進、地點移動、傷勢與隨身物品變化、情報不對稱更新、新增或回收之伏筆 ID）。
 4. **長篇／鉅作卷末自檢**：每完成一卷，統整該卷事實與未解伏筆，確認無前後衝突、人物性格未跑偏後，才進入下一卷。
 
@@ -113,7 +116,7 @@ description: 給讀者使用的小說產生器（Reader-Facing Autonomous Novel 
 
 1. 讀取 [resources/blind_proofreader_prompt.md](./resources/blind_proofreader_prompt.md)，透過 `define_subagent` 註冊**唯讀**子代理 `novel-blind-proofreader`（`enable_write_tools: false`、`enable_mcp_tools: false`、`enable_subagent_tools: false`）。
 2. 使用 `invoke_subagent` 啟動**全新**的 `novel-blind-proofreader` 實例：
-   - **只能**提供：乾淨閱讀版檔案路徑、語言契約（語言代碼、地區變體、語句與標點紅線，及合法多語言例外清單）、目標篇幅／字數範圍，並明確要求其嚴格把關**劇情邏輯、前後因果關係、用字用語、標點符號**。
+   - **只能**提供：乾淨閱讀版檔案路徑、語言契約（語言代碼、地區變體、語句與標點紅線，及合法多語言例外清單）、目標篇幅／字數範圍，並明確要求其嚴格把關**劇情邏輯、前後因果關係、用字用語、標點符號**，確實執行**揭曉句反向倒查法**、**遮蔽後續觸發點測試**與**開篇黃金章節（特別是長篇／鉅作分卷盲讀時的第一卷第一章）最高精度逐段精審**。
    - **嚴禁**提供：`01_outline.md`、`02_story_bible.md`、`03_continuity_log.md`、主對話創作脈絡或任何辯解提示。
    - 長篇／鉅作則依 `resources/blind_proofreader_prompt.md` 的「分卷盲讀＋跨卷事實表稽核」協定執行。
 3. 將校稿報告存至 `_production_spoilers/proofread_reports/round<N>.md`。
