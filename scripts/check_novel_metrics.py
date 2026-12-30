@@ -3,15 +3,18 @@
 
 Pure Python 3 standard library. Designed for the「給讀者使用的小說產生器」skill.
 Exit code 0 = PASS (no purity issues, no meta-leaks, and within target tolerance if given).
-Exit code 1 = FAIL.
+Exit code 1 = FAIL. Non-blocking rhythm & repetition findings are emitted as WARNING only.
 """
 
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import re
+import statistics
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Pattern, Tuple
 
@@ -369,6 +372,260 @@ def scan_meta_leaks(raw_line: str, line_no: int) -> List[Dict[str, object]]:
     return leaks
 
 
+CLICHE_WATCHLIST: List[str] = [
+    "深吸了一口氣", "深吸一口氣", "心跳漏了一拍", "眼中閃過一絲", "嘴角勾起一抹",
+    "空氣彷彿凝固", "時間彷彿靜止", "命運的齒輪", "不由自主地",
+    "let out a breath", "heart skipped a beat", "eyes widened",
+    "time seemed to stop", "couldn't help but",
+]
+
+RE_SENTENCE_SPLIT = re.compile(r"[。！？!?]+|\n+")
+RE_DIALOGUE_OUTER = re.compile(r"「[^」]*」|“[^”]*”|\"[^\"]*\"")
+RE_CLAUSE_SPLIT = re.compile(r"[\s，。！？；：、（）「」『』《》〈〉【】“”‘’\"'(),.!?;:\-—―]+")
+
+
+def _extract_edge_window(text: str, char_counted: bool, from_start: bool) -> str | List[str]:
+    if char_counted:
+        compact = re.sub(r"\s+", "", text)
+        return compact[:60] if from_start else compact[-60:]
+    words = [w.lower() for w in re.findall(r"\b[\w'-]+\b", text)]
+    return words[:20] if from_start else words[-20:]
+
+
+def _check_similar_edges(
+    chapter_bodies: List[Tuple[str, str]],
+    char_counted: bool,
+    from_start: bool,
+    label: str,
+    category: str,
+) -> Tuple[List[Dict[str, object]], List[Dict[str, object]]]:
+    warnings: List[Dict[str, object]] = []
+    similar_pairs: List[Dict[str, object]] = []
+    min_len = 15 if char_counted else 6
+    prefix_len = 6 if char_counted else 4
+
+    windows: List[Tuple[str, str | List[str]]] = [
+        (title, _extract_edge_window(body, char_counted, from_start))
+        for title, body in chapter_bodies
+    ]
+
+    for i in range(len(windows)):
+        t_a, w_a = windows[i]
+        if len(w_a) < min_len:
+            continue
+        for j in range(i + 1, len(windows)):
+            t_b, w_b = windows[j]
+            if len(w_b) < min_len:
+                continue
+            ratio = difflib.SequenceMatcher(None, w_a, w_b).ratio()
+            if ratio >= 0.55:
+                similar_pairs.append({"chapters": [t_a, t_b], "similarity": round(ratio, 3)})
+
+    if similar_pairs:
+        sample = ", ".join(
+            f"{p['chapters'][0]}↔{p['chapters'][1]} ({p['similarity']:.2f})"
+            for p in similar_pairs[:3]
+        )
+        warnings.append(
+            {
+                "category": category,
+                "message": f"Detected {len(similar_pairs)} similar chapter {label} pair(s): {sample}",
+            }
+        )
+
+    prefix_groups: Dict[str, List[str]] = {}
+    for title, win in windows:
+        if len(win) < prefix_len:
+            continue
+        if char_counted:
+            key = win[:prefix_len] if from_start else win[-prefix_len:]
+        else:
+            slice_w = win[:prefix_len] if from_start else win[-prefix_len:]
+            key = " ".join(slice_w)
+        prefix_groups.setdefault(key, []).append(title)
+
+    for key, titles in prefix_groups.items():
+        if len(titles) >= 3:
+            warnings.append(
+                {
+                    "category": category,
+                    "message": (
+                        f"{len(titles)} chapters share identical {label} "
+                        f"{'prefix' if from_start else 'suffix'} '{key}'"
+                    ),
+                }
+            )
+    return similar_pairs, warnings
+
+
+def analyze_rhythm_and_repetition(
+    chapter_bodies: List[Tuple[str, str]],
+    full_body: str,
+    lang: str,
+    script_family: str,
+    primary_total: int,
+) -> Tuple[Dict[str, object], List[Dict[str, object]]]:
+    """Compute non-blocking pacing and repetition diagnostics."""
+    char_counted = is_char_counted_lang(lang, script_family)
+    warnings: List[Dict[str, object]] = []
+
+    # 1. Sentence length rhythm
+    raw_sents = [s.strip() for s in RE_SENTENCE_SPLIT.split(full_body) if s.strip()]
+    sent_lengths: List[int] = []
+    for s in raw_sents:
+        if char_counted:
+            length = len(re.sub(r"[\s，、；：「」『』（）《》〈〉【】“”‘’\"'(),.;:]", "", s))
+        else:
+            length = len(re.findall(r"\b[\w'-]+\b", s))
+        if length > 0:
+            sent_lengths.append(length)
+
+    sent_count = len(sent_lengths)
+    sent_mean = round(statistics.mean(sent_lengths), 2) if sent_count else 0.0
+    if sent_count >= 2 and sent_mean > 0:
+        sent_cv = round(statistics.pstdev(sent_lengths) / sent_mean, 3)
+    else:
+        sent_cv = 0.0
+    if sent_count >= 15 and sent_cv < 0.22:
+        warnings.append(
+            {
+                "category": "monotonous_sentence_length",
+                "message": (
+                    f"Sentence length variation is low (cv={sent_cv}, mean={sent_mean}, "
+                    f"n={sent_count}); consider mixing short and long sentences"
+                ),
+            }
+        )
+
+    # 2. Dialogue ratio (outer quotes to avoid double-counting nested 『』 inside 「」)
+    dialogue_text = "".join(m.group(0) for m in RE_DIALOGUE_OUTER.finditer(full_body))
+    if char_counted:
+        dialogue_len = len(re.sub(r"\s+", "", dialogue_text))
+    else:
+        dialogue_len = len(re.findall(r"\b[\w'-]+\b", dialogue_text))
+    dialogue_ratio = round(dialogue_len / primary_total, 3) if primary_total > 0 else 0.0
+    substantial = primary_total >= (600 if char_counted else 250)
+    if substantial and (dialogue_ratio < 0.05 or dialogue_ratio > 0.80):
+        warnings.append(
+            {
+                "category": "dialogue_ratio_imbalance",
+                "message": (
+                    f"Dialogue ratio is {dialogue_ratio:.1%}; verify pacing balance "
+                    "(expected roughly 5%–80%)"
+                ),
+            }
+        )
+
+    # 3. Uniform chapter lengths
+    chapter_lengths = [
+        count_prose_length(body, lang, script_family)[0] for _, body in chapter_bodies
+    ]
+    chapter_len_cv: float | None = None
+    if len(chapter_lengths) >= 2:
+        ch_mean = statistics.mean(chapter_lengths)
+        if ch_mean > 0:
+            chapter_len_cv = round(statistics.pstdev(chapter_lengths) / ch_mean, 3)
+    if (
+        len(chapter_lengths) >= 4
+        and all(ln >= 200 for ln in chapter_lengths)
+        and chapter_len_cv is not None
+        and chapter_len_cv < 0.04
+    ):
+        warnings.append(
+            {
+                "category": "uniform_chapter_lengths",
+                "message": (
+                    f"Chapter lengths are unusually uniform (cv={chapter_len_cv}, "
+                    f"lengths={chapter_lengths})"
+                ),
+            }
+        )
+
+    # 4 & 5. Similar chapter openings / endings
+    similar_openings, open_warnings = _check_similar_edges(
+        chapter_bodies, char_counted, True, "opening", "similar_chapter_openings"
+    )
+    warnings.extend(open_warnings)
+    similar_endings, end_warnings = _check_similar_edges(
+        chapter_bodies, char_counted, False, "ending", "similar_chapter_endings"
+    )
+    warnings.extend(end_warnings)
+
+    # 6a. High-frequency cliché watchlist
+    lower_body = full_body.lower()
+    repeated_cliches: List[Dict[str, object]] = []
+    for phrase in CLICHE_WATCHLIST:
+        count = lower_body.count(phrase.lower())
+        if count >= 3:
+            repeated_cliches.append({"phrase": phrase, "count": count})
+            warnings.append(
+                {
+                    "category": "repeated_cliches",
+                    "message": f"High-frequency cliché '{phrase}' appears {count} times",
+                }
+            )
+
+    # 6b. Repeated n-gram phrases (non-noisy top 5)
+    ngram_counts: Counter[str] = Counter()
+    if char_counted:
+        for seg in RE_CLAUSE_SPLIT.split(full_body):
+            if len(seg) >= 8:
+                seen_in_seg = set()
+                for idx in range(len(seg) - 7):
+                    sub = seg[idx : idx + 8]
+                    if sub not in seen_in_seg:
+                        ngram_counts[sub] += 1
+                        seen_in_seg.add(sub)
+    else:
+        words = [w.lower() for w in re.findall(r"\b[\w'-]+\b", full_body)]
+        for idx in range(len(words) - 4):
+            ngram_counts[" ".join(words[idx : idx + 5])] += 1
+
+    repeated_phrases: List[Dict[str, object]] = []
+    selected_keys: List[str] = []
+    for phrase, count in ngram_counts.most_common():
+        if count < 4:
+            break
+        if char_counted:
+            if any(
+                any(phrase[k : k + 5] in prev for k in range(len(phrase) - 4))
+                for prev in selected_keys
+            ):
+                continue
+        else:
+            p_words = phrase.split()
+            if any(
+                sum(1 for w in p_words if w in prev.split()) >= 4 for prev in selected_keys
+            ):
+                continue
+        selected_keys.append(phrase)
+        repeated_phrases.append({"phrase": phrase, "count": count})
+        if len(repeated_phrases) >= 5:
+            break
+
+    if repeated_phrases:
+        summary = ", ".join(f"'{p['phrase']}'×{p['count']}" for p in repeated_phrases)
+        warnings.append(
+            {
+                "category": "repeated_phrases",
+                "message": f"Repeated phrase(s) detected: {summary}",
+            }
+        )
+
+    rhythm_metrics: Dict[str, object] = {
+        "sentence_count": sent_count,
+        "sentence_len_mean": sent_mean,
+        "sentence_len_cv": sent_cv,
+        "dialogue_ratio": dialogue_ratio,
+        "chapter_len_cv": chapter_len_cv,
+        "similar_chapter_openings": similar_openings,
+        "similar_chapter_endings": similar_endings,
+        "repeated_cliches": repeated_cliches,
+        "repeated_phrases": repeated_phrases,
+    }
+    return rhythm_metrics, warnings
+
+
 def analyze_manuscript(
     file_path: Path,
     lang: str,
@@ -384,6 +641,7 @@ def analyze_manuscript(
     raw_lines = file_path.read_text(encoding="utf-8").splitlines()
 
     chapters: List[Dict[str, object]] = []
+    chapter_bodies: List[Tuple[str, str]] = []
     current_title = "(Front Matter / Untitled)"
     current_lines: List[str] = []
     all_prose_lines: List[str] = []
@@ -402,6 +660,7 @@ def analyze_manuscript(
                 "secondary_count": secondary,
             }
         )
+        chapter_bodies.append((current_title, body))
 
     for idx, raw in enumerate(raw_lines, start=1):
         meta_leaks.extend(scan_meta_leaks(raw, idx))
@@ -461,6 +720,9 @@ def analyze_manuscript(
 
     full_body = "\n".join(all_prose_lines)
     total_primary, total_secondary = count_prose_length(full_body, lang, script_family)
+    rhythm_metrics, warnings = analyze_rhythm_and_repetition(
+        chapter_bodies, full_body, lang, script_family, total_primary
+    )
 
     target_check: Dict[str, object] | None = None
     target_ok = True
@@ -504,12 +766,16 @@ def analyze_manuscript(
         "purity_issues": purity_issues,
         "meta_leak_count": len(meta_leaks),
         "meta_leaks": meta_leaks,
+        "rhythm_metrics": rhythm_metrics,
+        "warning_count": len(warnings),
+        "warnings": warnings,
     }
 
 
 def print_report(result: Dict[str, object]) -> None:
     """Print a concise human-readable report."""
     metrics = result["metrics"]
+    rm = result["rhythm_metrics"]
     print(f"STATUS: {result['status']}")
     print(f"File: {result['file']}")
     print(f"Language: {result['lang']} (script profile: {result['script_profile']})")
@@ -549,6 +815,16 @@ def print_report(result: Dict[str, object]) -> None:
             f"  [META] line {leak['line']} ({leak['category']}): "
             f"'{leak['sample']}' | {leak['snippet']}"
         )
+
+    ch_cv_str = f"{rm['chapter_len_cv']:.3f}" if rm["chapter_len_cv"] is not None else "n/a"
+    print(
+        f"Rhythm metrics: sentences={rm['sentence_count']}, "
+        f"mean_len={rm['sentence_len_mean']}, sent_len_cv={rm['sentence_len_cv']:.3f}, "
+        f"dialogue_ratio={rm['dialogue_ratio']:.1%}, chapter_len_cv={ch_cv_str}"
+    )
+    print(f"Rhythm & repetition warnings (non-blocking): {result['warning_count']}")
+    for warn in result["warnings"]:
+        print(f"  [WARNING] ({warn['category']}): {warn['message']}")
 
 
 def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
