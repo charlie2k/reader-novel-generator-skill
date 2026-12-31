@@ -458,14 +458,284 @@ def _check_similar_edges(
     return similar_pairs, warnings
 
 
+ENDING_CARRIER_KEYWORDS: Dict[str, Tuple[str, ...]] = {
+    "phone_message": (
+        "手機", "簡訊", "訊息", "來電", "電話", "響起", "震動", "鈴聲", "通知", "未接",
+        "phone", "text message", "message", "call", "rang", "ringing", "vibrated", "notification",
+    ),
+    "door_knock": (
+        "敲門", "拍門", "門鈴", "門外有人", "踹門",
+        "knock", "doorbell", "at the door",
+    ),
+    "letter_note": (
+        "信封", "紙條", "便條", "寄件", "信件", "函件",
+        "envelope", "note slipped", "letter",
+    ),
+}
+
+RE_AGE_MARKER = re.compile(
+    r"(?:\d{1,3}|[一二三四五六七八九十兩百]{1,3})\s*歲|\b\d{1,3}(?:-year-old|\s+years?\s+old)\b",
+    re.IGNORECASE,
+)
+RE_PROFESSION_NOUN = re.compile(
+    r"(?:醫師|醫生|護士|護理師|律師|檢察官|法官|警察|刑警|警官|工程師|教授|老師|教師|記者|"
+    r"主管|總監|總裁|經理|秘書|顧問|設計師|建築師|會計師|財務長|執行長|老闆|店員|司機|"
+    r"船長|艦長|將軍|隊長|偵探|研究員|科學家|作家|編輯|主播|攝影師|廚師|調酒師|學生|"
+    r"大學生|高中生|實習生|助理|特工|殺手|傭兵|騎士|法師|祭司|長老|掌門|護衛|侍衛|管家|"
+    r"\b(?:doctor|nurse|lawyer|prosecutor|judge|detective|officer|engineer|professor|teacher|"
+    r"journalist|manager|director|executive|secretary|consultant|designer|architect|accountant|"
+    r"owner|clerk|driver|captain|general|researcher|scientist|writer|editor|photographer|chef|"
+    r"student|intern|assistant|agent|knight|guard|butler)\b)",
+    re.IGNORECASE,
+)
+RE_INLINE_PUNCT_STRIP = re.compile(r"[\s，。！？；：、（）「」『』《》〈〉【】“”‘’\"'(),.!?;:\-—―]+")
+
+
+def _normalize_dialogue(text: str, char_counted: bool) -> str:
+    inner = text.strip()
+    if inner and inner[0] in "「『“\"":
+        inner = inner[1:]
+    if inner and inner[-1] in "」』”\"":
+        inner = inner[:-1]
+    cleaned = RE_INLINE_PUNCT_STRIP.sub("" if char_counted else " ", inner).strip()
+    return cleaned if char_counted else re.sub(r"\s+", " ", cleaned.lower())
+
+
+def _extract_dialogue_affix(norm: str, char_counted: bool, from_start: bool) -> str:
+    if char_counted:
+        if len(norm) < 6:
+            return ""
+        return norm[:5] if from_start else norm[-5:]
+    words = norm.split()
+    if len(words) < 4:
+        return ""
+    return " ".join(words[:3] if from_start else words[-3:])
+
+
+def _detect_form_repetition_candidates(
+    chapter_bodies: List[Tuple[str, str]],
+    dialogue_records: List[Dict[str, object]],
+    prose_line_records: List[Tuple[str, int, str]],
+    char_counted: bool,
+) -> Tuple[Dict[str, object], List[Dict[str, object]]]:
+    warnings: List[Dict[str, object]] = []
+    chapter_index_map = {title: idx for idx, (title, _) in enumerate(chapter_bodies)}
+
+    # 1. Repeated dialogue opening/closing formula patterns
+    pattern_groups: Dict[Tuple[str, str], List[Dict[str, object]]] = {}
+    for rec in dialogue_records:
+        norm = _normalize_dialogue(str(rec["text"]), char_counted)
+        if not norm:
+            continue
+        for pos, from_start in (("opening", True), ("closing", False)):
+            affix = _extract_dialogue_affix(norm, char_counted, from_start)
+            if affix:
+                pattern_groups.setdefault((pos, affix), []).append(rec)
+
+    repeated_dialogue_patterns: List[Dict[str, object]] = []
+    for (pos, affix), recs in sorted(
+        pattern_groups.items(), key=lambda kv: (-len(kv[1]), kv[0][0], kv[0][1])
+    ):
+        distinct_chapters = list(dict.fromkeys(str(r["chapter"]) for r in recs))
+        if (len(recs) >= 3 and len(distinct_chapters) >= 2) or len(recs) >= 4:
+            entry = {
+                "position": pos,
+                "pattern": affix,
+                "count": len(recs),
+                "chapters": distinct_chapters,
+                "locations": [f"{r['chapter']}:L{r['line']}" for r in recs[:6]],
+                "sample": str(recs[0]["text"])[:40],
+                "note": "需動機審核（非模板判決）",
+            }
+            repeated_dialogue_patterns.append(entry)
+            if len(repeated_dialogue_patterns) >= 5:
+                break
+
+    if repeated_dialogue_patterns:
+        summary = ", ".join(
+            f"[{p['position']}] '{p['pattern']}'×{p['count']} ({'/'.join(p['chapters'][:3])})"
+            for p in repeated_dialogue_patterns[:3]
+        )
+        warnings.append(
+            {
+                "category": "repeated_dialogue_patterns",
+                "message": (
+                    f"重複對話句式候選（需動機審核，非模板判決）：{summary}"
+                ),
+            }
+        )
+
+    # 2. Repeated or near-identical dialogue line candidates (clusters >= 3)
+    eligible = []
+    for rec in dialogue_records:
+        norm = _normalize_dialogue(str(rec["text"]), char_counted)
+        enough = (len(norm) >= 6) if char_counted else (len(norm.split()) >= 4)
+        if enough:
+            eligible.append((rec, norm))
+
+    clusters: List[List[Tuple[Dict[str, object], str]]] = []
+    for rec, norm in eligible:
+        placed = False
+        for cluster in clusters:
+            rep_norm = cluster[0][1]
+            if difflib.SequenceMatcher(None, norm, rep_norm).ratio() >= 0.78:
+                cluster.append((rec, norm))
+                placed = True
+                break
+        if not placed:
+            clusters.append([(rec, norm)])
+
+    repeated_dialogue_candidates: List[Dict[str, object]] = []
+    for cluster in sorted(clusters, key=lambda c: -len(c)):
+        if len(cluster) < 3:
+            continue
+        recs = [item[0] for item in cluster]
+        ch_indices = [chapter_index_map.get(str(r["chapter"]), -1) for r in recs]
+        intervals = [
+            ch_indices[k] - ch_indices[k - 1]
+            for k in range(1, len(ch_indices))
+            if ch_indices[k] >= 0 and ch_indices[k - 1] >= 0
+        ]
+        prev_cues = [str(r["prev_context"]).strip() for r in recs if str(r["prev_context"]).strip()]
+        distinct_cues = list(dict.fromkeys(prev_cues))
+        cross_cue_note = (
+            "相鄰敘述線索不同，請校稿員確認是否跨人物重複"
+            if len(distinct_cues) >= 2
+            else "請校稿員結合上下文判斷屬母題、習慣或模板"
+        )
+        candidate = {
+            "sample": str(recs[0]["text"])[:50],
+            "count": len(recs),
+            "occurrences": [
+                {
+                    "chapter": str(r["chapter"]),
+                    "line": int(r["line"]),
+                    "text": str(r["text"])[:60],
+                    "prev_context": str(r["prev_context"])[:30],
+                    "next_context": str(r["next_context"])[:30],
+                }
+                for r in recs
+            ],
+            "chapter_intervals": intervals,
+            "context_note": cross_cue_note,
+        }
+        repeated_dialogue_candidates.append(candidate)
+        locs = ", ".join(f"{o['chapter']}:L{o['line']}" for o in candidate["occurrences"][:5])
+        warnings.append(
+            {
+                "category": "repeated_dialogue_candidates",
+                "message": (
+                    f"重複台詞候選 '{candidate['sample']}' ×{candidate['count']} "
+                    f"（位置：{locs}；章距：{intervals}；{cross_cue_note}，出現次數本身不代表模板）"
+                ),
+            }
+        )
+        if len(repeated_dialogue_candidates) >= 5:
+            break
+
+    # 3. Chapter ending carrier concentration candidates
+    chapter_ending_carrier_candidates: List[Dict[str, object]] = []
+    n_chapters = len(chapter_bodies)
+    if n_chapters >= 3:
+        for carrier, keywords in ENDING_CARRIER_KEYWORDS.items():
+            matched_chapters: List[Tuple[int, str, str]] = []
+            for idx, (title, body) in enumerate(chapter_bodies):
+                lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+                tail = lines[-1] if lines else ""
+                if char_counted:
+                    tail_check = re.sub(r"\s+", "", body)[-120:] if len(tail) < 20 else tail
+                    hit = next((kw for kw in keywords if kw in tail_check), None)
+                else:
+                    words = body.split()
+                    tail_check = " ".join(words[-40:]) if len(tail.split()) < 10 else tail
+                    tail_low = tail_check.lower()
+                    hit = next((kw for kw in keywords if kw in tail_low), None)
+                if hit:
+                    matched_chapters.append((idx, title, hit))
+
+            if len(matched_chapters) >= 3:
+                idxs = [m[0] for m in matched_chapters]
+                max_run = 1
+                cur_run = 1
+                for k in range(1, len(idxs)):
+                    if idxs[k] == idxs[k - 1] + 1:
+                        cur_run += 1
+                        max_run = max(max_run, cur_run)
+                    else:
+                        cur_run = 1
+                if len(matched_chapters) * 2 >= n_chapters or max_run >= 3:
+                    ch_titles = [m[1] for m in matched_chapters]
+                    hit_kws = list(dict.fromkeys(m[2] for m in matched_chapters))
+                    entry = {
+                        "carrier": carrier,
+                        "chapter_count": len(matched_chapters),
+                        "total_chapters": n_chapters,
+                        "max_consecutive": max_run,
+                        "chapters": ch_titles,
+                        "keywords": hit_kws,
+                        "note": "章末載體集中候選（請審核是否有劇情升級，非直接模板判決）",
+                    }
+                    chapter_ending_carrier_candidates.append(entry)
+                    warnings.append(
+                        {
+                            "category": "chapter_ending_carrier_candidates",
+                            "message": (
+                                f"章末載體集中候選 [{carrier}] 出現於 {len(matched_chapters)}/{n_chapters} 章"
+                                f"（最長連續 {max_run} 章，章節：{'、'.join(ch_titles[:5])}；"
+                                f"關鍵詞：{'/'.join(hit_kws[:4])}；請審核是否具劇情升級，非直接模板判決）"
+                            ),
+                        }
+                    )
+
+    # 4. Formulaic character introduction sentence candidates (age + profession in same sentence)
+    character_intro_formula_candidates: List[Dict[str, object]] = []
+    for ch_title, line_no, text in prose_line_records:
+        for sent in re.split(r"[。！？!?]+", text):
+            s = sent.strip()
+            if not s:
+                continue
+            if RE_AGE_MARKER.search(s) and RE_PROFESSION_NOUN.search(s):
+                character_intro_formula_candidates.append(
+                    {"chapter": ch_title, "line": line_no, "snippet": s[:60]}
+                )
+    if len(character_intro_formula_candidates) >= 3:
+        sample = "; ".join(
+            f"{c['chapter']}:L{c['line']} '{c['snippet'][:28]}'"
+            for c in character_intro_formula_candidates[:4]
+        )
+        warnings.append(
+            {
+                "category": "character_intro_formula_candidates",
+                "message": (
+                    f"人物介紹句式候選（共 {len(character_intro_formula_candidates)} 句同含年齡與職業詞）："
+                    f"{sample}（請審核是否過度像人物卡貼入正文，非直接模板判決）"
+                ),
+            }
+        )
+
+    candidate_data: Dict[str, object] = {
+        "repeated_dialogue_patterns": repeated_dialogue_patterns,
+        "repeated_dialogue_candidates": repeated_dialogue_candidates,
+        "chapter_ending_carrier_candidates": chapter_ending_carrier_candidates,
+        "character_intro_formula_candidates": (
+            character_intro_formula_candidates
+            if len(character_intro_formula_candidates) >= 3
+            else []
+        ),
+    }
+    return candidate_data, warnings
+
+
 def analyze_rhythm_and_repetition(
     chapter_bodies: List[Tuple[str, str]],
     full_body: str,
     lang: str,
     script_family: str,
     primary_total: int,
+    dialogue_records: List[Dict[str, object]] | None = None,
+    prose_line_records: List[Tuple[str, int, str]] | None = None,
 ) -> Tuple[Dict[str, object], List[Dict[str, object]]]:
-    """Compute non-blocking pacing and repetition diagnostics."""
+    """Compute non-blocking pacing and repetition candidate diagnostics."""
     char_counted = is_char_counted_lang(lang, script_family)
     warnings: List[Dict[str, object]] = []
 
@@ -608,9 +878,18 @@ def analyze_rhythm_and_repetition(
         warnings.append(
             {
                 "category": "repeated_phrases",
-                "message": f"Repeated phrase(s) detected: {summary}",
+                "message": f"Repeated phrase(s) candidate (review for motif vs filler): {summary}",
             }
         )
+
+    # 7. Round-2 form repetition candidates (dialogue patterns/lines, ending carriers, intro formula)
+    candidate_data, candidate_warnings = _detect_form_repetition_candidates(
+        chapter_bodies,
+        dialogue_records or [],
+        prose_line_records or [],
+        char_counted,
+    )
+    warnings.extend(candidate_warnings)
 
     rhythm_metrics: Dict[str, object] = {
         "sentence_count": sent_count,
@@ -622,6 +901,7 @@ def analyze_rhythm_and_repetition(
         "similar_chapter_endings": similar_endings,
         "repeated_cliches": repeated_cliches,
         "repeated_phrases": repeated_phrases,
+        **candidate_data,
     }
     return rhythm_metrics, warnings
 
@@ -642,11 +922,14 @@ def analyze_manuscript(
 
     chapters: List[Dict[str, object]] = []
     chapter_bodies: List[Tuple[str, str]] = []
+    dialogue_records: List[Dict[str, object]] = []
+    prose_line_records: List[Tuple[str, int, str]] = []
     current_title = "(Front Matter / Untitled)"
     current_lines: List[str] = []
     all_prose_lines: List[str] = []
     purity_issues: List[Dict[str, object]] = []
     meta_leaks: List[Dict[str, object]] = []
+    prev_clean_line = ""
 
     def flush_chapter() -> None:
         if not current_lines:
@@ -696,6 +979,7 @@ def analyze_manuscript(
                 flush_chapter()
                 current_lines = []
             current_title = heading_title
+            prev_clean_line = ""
             continue
 
         clean_line = strip_markdown_line(raw)
@@ -704,6 +988,22 @@ def analyze_manuscript(
 
         current_lines.append(clean_line)
         all_prose_lines.append(clean_line)
+        prose_line_records.append((current_title, idx, clean_line))
+        for dm in RE_DIALOGUE_OUTER.finditer(clean_line):
+            before = clean_line[max(0, dm.start() - 25) : dm.start()].strip()
+            after = clean_line[dm.end() : dm.end() + 25].strip()
+            if not before and prev_clean_line:
+                before = prev_clean_line[-25:].strip()
+            dialogue_records.append(
+                {
+                    "chapter": current_title,
+                    "line": idx,
+                    "text": dm.group(0),
+                    "prev_context": before,
+                    "next_context": after,
+                }
+            )
+        prev_clean_line = clean_line
         purity_issues.extend(
             scan_line_purity(
                 clean_line,
@@ -721,7 +1021,13 @@ def analyze_manuscript(
     full_body = "\n".join(all_prose_lines)
     total_primary, total_secondary = count_prose_length(full_body, lang, script_family)
     rhythm_metrics, warnings = analyze_rhythm_and_repetition(
-        chapter_bodies, full_body, lang, script_family, total_primary
+        chapter_bodies,
+        full_body,
+        lang,
+        script_family,
+        total_primary,
+        dialogue_records=dialogue_records,
+        prose_line_records=prose_line_records,
     )
 
     target_check: Dict[str, object] | None = None
